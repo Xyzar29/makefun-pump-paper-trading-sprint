@@ -1,15 +1,16 @@
-// Cap-margin confirmed momentum ladder for pump.fun bonding-curve replay (paper only).
+// Two-scan persistence momentum bot for pump.fun bonding-curve replay (paper only).
 //
-// Entry orders are deliberately sized above the per-batch cap (1% of real
-// reserves): the harness rejects oversized orders for free, so a buy only
-// fills when real reserves actually grow enough in the two latency slots --
-// inflow confirmation you do not pay for. Candidates need breadth (distinct
-// buyers), positive recent net flow and reserve depth. Once in, pyramid rungs
-// at the normal cap while flow holds, bank staged trims (+12% / +35% / +80%),
-// trail the rest tightly, and cut on stop, stale age or flow flip. Sell orders
-// use zero slippage tolerance (a free limit: they fill only into strength and
-// widen automatically if they keep missing). Small paced probes on liquid
-// coins keep the distinct-mints guardrail satisfied.
+// A coin must pass the breadth/flow/depth gates, then pass them again 250 slots
+// later with its price at least 12% above the first scan: persistence, not a
+// single burst. Entries are sized at the per-batch cap (1% of real reserves)
+// with zero slippage tolerance, so a buy fills only if the price has not run
+// away during the two latency slots (rejected orders cost nothing). Winners
+// are banked in repeated harvest trims above +15%, with staged trims, a tight
+// trailing exit, and cuts on stop-loss, stale age or flow flip. Sell orders
+// also use zero slippage tolerance (fill only into strength, widening if they
+// keep missing). Small paced probes on liquid coins keep the distinct-mints
+// guardrail satisfied. Parameters were tuned on the dev window split into
+// 6-hour folds and sliding windows, not on the full window alone.
 //
 // Protocol: agent-fun/replay/v2. Reads hello/batch/done JSON lines on stdin,
 // writes one reply per batch echoing its seq. Deterministic: no clock, no
@@ -22,36 +23,40 @@ const SOL = 1_000_000_000;
 // ---- strategy parameters (tuned on the dev window, split into 6h folds) ----
 const P = {
   // entry gates
-  minReal: 5 * SOL, // real quote reserves, lamports
-  maxReal: 45 * SOL,
-  minBuyers: 6, // distinct buyers seen on the coin
-  minTrades: 12,
+  minReal: 3 * SOL, // real quote reserves, lamports
+  maxReal: 20 * SOL,
+  minBuyers: 5, // distinct buyers seen on the coin
+  minTrades: 10,
   minAgeSlots: 25,
   maxAgeSlots: 6000,
   maxRunup: 6.5, // price vs create price
   flowWindow: 120, // slots of recent flow examined
-  minFlowBuyShare: 0.55, // buy volume share in the flow window
-  minRecentBuyers: 4,
-  minNetFlow: 0.3 * SOL, // net inflow inside the flow window
+  minFlowBuyShare: 0.58, // buy volume share in the flow window
+  minRecentBuyers: 5,
+  minNetFlow: 0.25 * SOL, // net inflow inside the flow window
   maxDipFromPeak: 0.06, // price may sit at most this far under its peak
   minDipFromPeak: 0, // ...and at least this far (dip-buy sleeve when > 0)
   // sizing
-  initialTarget: 1.2 * SOL,
-  positionTarget: 5 * SOL, // pyramid ceiling per coin (cost basis)
-  capUse: 1.3, // entry size vs per-batch cap (>1 = cap-margin confirmation)
-  addCapUse: 0.92, // pyramid rung size vs cap
-  addEverySlots: 3,
-  addMinRet: -0.03, // only add to positions already in profit
+  initialTarget: 1 * SOL,
+  positionTarget: 1.6 * SOL, // pyramid ceiling per coin (cost basis)
+  capUse: 0.99, // entry size vs per-batch cap (>1 = cap-margin confirmation)
+  addCapUse: 0.99, // pyramid rung size vs cap
+  addEverySlots: 15,
+  addMinRet: 0.08, // only add to positions already in profit
   cashReserve: 0.35 * SOL,
   // exits
-  stopLoss: -0.09,
-  trim1Ret: 0.12, trim1Frac: 0.6,
-  trim2Ret: 0.35, trim2Frac: 0.5,
-  trim3Ret: 0.8, trim3Frac: 0.70,
-  trailArm: 0.12, trailGiveback: 0.05,
+  stopLoss: -0.07,
+  trim1Ret: 0.14, trim1Frac: 0.5,
+  confirmSlots: 250,
+  addAfterPeak: 0, // adds only after position peak return reaches this (0 = off)
+  confirmMinGain: 0.12, // price vs first-pass price at confirmation // candidate must pass gates again this many slots later
+  harvestRet: 0.15, harvestFrac: 0.4, // repeated partial bank above this return (9 = off)
+  trim2Ret: 0.28, trim2Frac: 0.6,
+  trim3Ret: 0.55, trim3Frac: 0.7,
+  trailArm: 0.1, trailGiveback: 0.06,
   flowExitShare: 0.38, // recent buy share below this = flow flipped
-  staleSlots: 220, // exit flat positions after this
-  maxHoldSlots: 450,
+  staleSlots: 140, // exit flat positions after this
+  maxHoldSlots: 260,
   nearCompleteReal: 74 * SOL,
   // guardrail probes
   probeTargetMints: 24,
@@ -59,8 +64,8 @@ const P = {
   probeHoldSlots: 60,
   probePaceSlots: 1400, // one extra required mint per this many slots
   // slippage tolerance on orders (bps vs decision price)
-  buySlippageBps: 10000,
-  reentryCooldown: 90,
+  buySlippageBps: 0,
+  reentryCooldown: 300,
   sellSlippageBps: 0,
   stopSlippageBps: 10000,
 };
@@ -94,6 +99,7 @@ const positions = new Map<string, { tokens: number; cost: number }>();
 const posInfo = new Map<string, Pos>();
 const pending = new Map<string, { mint: string; side: string; slot: number; probe: boolean; amount: number }>();
 const watch = new Set<string>();
+const firstPass = new Map<string, { slot: number; price: number }>();
 const tradedMints = new Set<string>(); // mints with a filled buy >= 0.01 SOL
 const soldMints = new Set<string>();
 const enteredMints = new Map<string, number>(); // mint -> slot of last main entry (re-entry cooldown)
@@ -213,6 +219,7 @@ function decide(slot: number, touched: Set<string>): Order[] {
     if (info.probe) {
       if (age >= P.probeHoldSlots || ret >= 0.06 || ret <= -0.06) sellFrac = 1;
     } else if (ret <= P.stopLoss) { sellFrac = 1; hardExit = true; }
+    else if (ret >= P.harvestRet) sellFrac = P.harvestFrac;
     else if (info.stage === 0 && ret >= P.trim1Ret) { sellFrac = P.trim1Frac; info.stage = 1; }
     else if (info.stage === 1 && ret >= P.trim2Ret) { sellFrac = P.trim2Frac; info.stage = 2; }
     else if (info.stage === 2 && ret >= P.trim3Ret) { sellFrac = P.trim3Frac; info.stage = 3; }
@@ -253,6 +260,7 @@ function decide(slot: number, touched: Set<string>): Order[] {
     const mark = pos.tokens * price(c) * 0.9875;
     const ret = pos.cost > 0 ? mark / pos.cost - 1 : 0;
     if (ret < P.addMinRet) continue;
+    if (P.addAfterPeak > 0 && info.peakRet < P.addAfterPeak) continue;
     const fs = flowStats(c, slot);
     if (fs.share < 0.42) continue;
     const amount = Math.min(
@@ -295,6 +303,12 @@ function decide(slot: number, touched: Set<string>): Order[] {
     if (c.peakPrice > 0 && p > c.peakPrice * (1 - P.minDipFromPeak)) continue;
     const fs = flowStats(c, slot);
     if (fs.share < P.minFlowBuyShare || fs.buyers < P.minRecentBuyers || fs.net < P.minNetFlow) continue;
+    if (P.confirmSlots > 0) {
+      const fp = firstPass.get(mint);
+      if (!fp || slot - fp.slot > 900) { firstPass.set(mint, { slot, price: p }); continue; }
+      if (slot - fp.slot < P.confirmSlots) continue;
+      if (p < fp.price * (1 + P.confirmMinGain)) { firstPass.set(mint, { slot, price: p }); continue; }
+    }
     const score =
       Math.log10(c.real / SOL) * 2 +
       fs.share * 3 +
